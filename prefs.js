@@ -34,8 +34,15 @@
 		for (const [id, key] of menus) {
 			const el = $(id);
 			if (!el) continue;
-			el.value = String(get(key));
-			el.addEventListener("change", () => set(key, el.value));
+			const val = String(get(key));
+			el.setAttribute("value", val);
+			el.value = val;
+			const popup = el.menupopup || el.querySelector("menupopup");
+			if (popup && (!el.selectedItem || el.selectedItem.getAttribute("value") !== val)) {
+				const match = [...popup.children].find((m) => m.getAttribute("value") === val);
+				if (match) el.selectedItem = match;
+			}
+			el.addEventListener("command", () => set(key, el.value));
 		}
 		for (const [id, key] of checks) {
 			const el = $(id);

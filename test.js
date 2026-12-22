@@ -700,10 +700,10 @@ const STYLE_VALUES = new Set(STYLES.map(([value]) => value));
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
 	for (const [value, label] of STYLES) {
 		assert.ok(pane.includes(`value="${value}"`), `Settings is missing the ${value} style`);
-		assert.ok(pane.includes(`>${label}<`), `Settings is missing the label for ${value}`);
+		assert.ok(pane.includes(`label="${label}"`), `Settings is missing the label for ${value}`);
 	}
 	// And nothing the pane offers may be a style bootstrap.js cannot draw.
-	const styleOptions = /id="sf-style">([\s\S]*?)<\/html:select>/.exec(pane);
+	const styleOptions = /id="sf-style"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(styleOptions, "the style menu is in the pane");
 	for (const m of styleOptions[1].matchAll(/value="([a-z]+)"/g)) {
 		assert.ok(STYLE_VALUES.has(m[1]), `Settings offers an unknown style: ${m[1]}`);
@@ -3250,7 +3250,7 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 		assert.ok(/^Key[A-Z]$/.test(spec.code), `${value} names a letter key`);
 	}
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
-	const options = /id="sf-annotate-key">([\s\S]*?)<\/html:select>/.exec(pane);
+	const options = /id="sf-annotate-key"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(options, "the shortcut menu is in the Settings pane");
 	const offered = [...options[1].matchAll(/value="([a-z-]+)"/g)].map((m) => m[1]);
 	assert.deepStrictEqual(offered, ANNOTATE_KEYS.map(([value]) => value),
@@ -3280,7 +3280,7 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 	assert.strictEqual(keyLabel(JUMP_KEYS[1][1]), "\\", "the bare backslash is shown as itself");
 
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
-	const options = /id="sf-jump-key">([\s\S]*?)<\/html:select>/.exec(pane);
+	const options = /id="sf-jump-key"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(options, "the jump menu is in the Settings pane");
 	const offered = [...options[1].matchAll(/value="([a-z-]+)"/g)].map((m) => m[1]);
 	assert.deepStrictEqual(offered, JUMP_KEYS.map(([value]) => value),
@@ -3303,7 +3303,7 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 	assert.strictEqual(new Set(chords).size, chords.length, "no two shortcut settings offer the same chord");
 
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
-	const options = /id="sf-toggle-key">([\s\S]*?)<\/html:select>/.exec(pane);
+	const options = /id="sf-toggle-key"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(options, "the toggle menu is in the Settings pane");
 	const offered = [...options[1].matchAll(/value="([a-z-]+)"/g)].map((m) => m[1]);
 	assert.deepStrictEqual(offered, TOGGLE_KEYS.map(([value]) => value));
@@ -3320,7 +3320,7 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 	assert.strictEqual(readAloudKeyPressed(key({ altKey: true, code: "KeyT" })), null);
 
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
-	const options = /id="sf-read-aloud-key">([\s\S]*?)<\/html:select>/.exec(pane);
+	const options = /id="sf-read-aloud-key"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(options, "the read-aloud keys are in the Settings pane");
 	const offered = [...options[1].matchAll(/value="([a-z-]+)"/g)].map((m) => m[1]);
 	assert.deepStrictEqual(offered, READ_ALOUD_KEYS.map(([value]) => value));
@@ -3329,7 +3329,7 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 // The reader menu and the Settings pane offer the same three click modes.
 {
 	const pane = require("fs").readFileSync("prefs.xhtml", "utf8");
-	const options = /id="sf-click">([\s\S]*?)<\/html:select>/.exec(pane);
+	const options = /id="sf-click"[^>]*>([\s\S]*?)<\/menulist>/.exec(pane);
 	assert.ok(options, "the click menu is in the Settings pane");
 	const offered = [...options[1].matchAll(/value="([a-z-]+)"/g)].map((m) => m[1]);
 	assert.deepStrictEqual(offered, CLICK_MODES, "Settings offers the modes the plugin knows");
