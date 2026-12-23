@@ -24,6 +24,7 @@
 const assert = require("assert");
 const {
 	detectColumns, segmentPage, splitSentences, prevToken, mergeTiny, solidColor, charsToLines, mergeBoxes,
+	displayRows, absorbDisplayRows,
 	materialize, toPercent, toUserBox, pageAspect, wordRanges, lineRanges,
 	GRANULARITIES, STYLES, CSS, describePage, padBoxes, LIST_LABEL_RE,
 	countRead, eraseCount, showCount,
@@ -3506,6 +3507,142 @@ assert.deepStrictEqual(texts([{ text: "[GG24] for a general criterion. It is sha
 	assert.strictEqual(phrase.text, "beta gamma");
 	assert.ok(phrase.rects[0][0] > plain[0].rects[0][0] && phrase.rects[0][2] < plain[0].rects[0][2],
 		"the box is the phrase's, inside the sentence's");
+}
+
+// displayRows: exact equivalence with fixed-point closure (including transitive
+// backward merges from large-size rows) + fast performance on 1,000+ lines.
+{
+	function naiveDisplayRows(lines) {
+		const rows = [];
+		for (const line of lines) {
+			if (line.furniture || line.kind !== "display") continue;
+			rows.push({ col: line.col, rot: line.rot, rect: line.rect.slice(), size: line.size });
+		}
+		let merged = true;
+		while (merged) {
+			merged = false;
+			for (let i = rows.length - 1; i > 0 && !merged; i--) {
+				for (let j = i - 1; j >= 0; j--) {
+					const a = rows[j], b = rows[i];
+					if (a.col !== b.col || a.rot !== b.rot) continue;
+					const gap = Math.max(a.rect[1], b.rect[1]) - Math.min(a.rect[3], b.rect[3]);
+					if (gap > 1.6 * Math.max(a.size, b.size)) continue;
+					a.rect = [
+						Math.min(a.rect[0], b.rect[0]), Math.min(a.rect[1], b.rect[1]),
+						Math.max(a.rect[2], b.rect[2]), Math.max(a.rect[3], b.rect[3]),
+					];
+					a.size = Math.max(a.size, b.size);
+					rows.splice(i, 1);
+					merged = true;
+					break;
+				}
+			}
+		}
+		return rows;
+	}
+	const normRows = (rs) => rs
+		.map((r) => ({ col: r.col ? r.col.id : -1, rot: r.rot, rect: r.rect, size: r.size }))
+		.sort((a, b) => (a.col - b.col) || (a.rot - b.rot) || (a.rect[1] - b.rect[1]) || (a.rect[0] - b.rect[0]));
+
+	const c0 = { id: 0, left: 50, right: 300 }, c1 = { id: 1, left: 320, right: 560 };
+	// Edge case: small rows A, B separated by 40pt, then large-size row C at top
+	// merges with B and transitively pulls in A backwards.
+	const tricky = [
+		{ col: c0, rot: 0, kind: "display", furniture: false, size: 10, rect: [100, 0, 150, 10] },
+		{ col: c0, rot: 0, kind: "display", furniture: false, size: 10, rect: [110, 50, 160, 60] },
+		{ col: c0, rot: 0, kind: "display", furniture: false, size: 100, rect: [90, 120, 200, 130] },
+		{ col: c0, rot: 0, kind: "display", furniture: false, size: 10, rect: [100, 500, 140, 510] },
+		{ col: c0, rot: 0, kind: "display", furniture: false, size: 10, rect: [105, 502, 135, 508] },
+		{ col: c1, rot: 0, kind: "display", furniture: false, size: 12, rect: [350, 10, 400, 20] },
+		{ col: c1, rot: 90, kind: "display", furniture: false, size: 12, rect: [350, 15, 400, 25] },
+	];
+	assert.deepStrictEqual(normRows(displayRows(tricky)), normRows(naiveDisplayRows(tricky)),
+		"transitive backward merge matches reference");
+
+	// Deterministic pseudo-random equivalence checks across 40 trials
+	let seed = 1337;
+	const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+	for (let trial = 0; trial < 40; trial++) {
+		const sample = [];
+		const cols = [c0, c1];
+		for (let i = 0; i < 35; i++) {
+			const y0 = Math.floor(rand() * 500);
+			const h = 4 + Math.floor(rand() * 25);
+			const size = rand() < 0.15 ? 40 : 6 + Math.floor(rand() * 10);
+			sample.push({
+				col: cols[i % 2],
+				rot: rand() < 0.1 ? 90 : 0,
+				kind: "display",
+				furniture: false,
+				size,
+				rect: [60 + Math.floor(rand() * 80), y0, 160 + Math.floor(rand() * 80), y0 + h],
+			});
+		}
+		assert.deepStrictEqual(normRows(displayRows(sample)), normRows(naiveDisplayRows(sample)),
+			`trial ${trial}: displayRows matches fixed-point reference`);
+	}
+
+	// Performance benchmark: 1,000 fragmented lines through displayRows + absorbDisplayRows
+	const col = { left: 50, right: 560, bottom: 0, top: 800 };
+	const frag = [];
+	for (let i = 0; i < 1000; i++) {
+		const y = 780 - (i % 500) * 1.5;
+		const isDisp = i % 2 === 0;
+		frag.push({
+			col,
+			rot: 0,
+			kind: isDisp ? "display" : "text",
+			furniture: false,
+			flow: false,
+			inline: false,
+			textWords: 0,
+			size: 10,
+			text: isDisp ? "x" : "1",
+			rect: [100 + (i % 5) * 40, y, 130 + (i % 5) * 40, y + 8],
+		});
+	}
+	const t0 = performance.now();
+	const rows = displayRows(frag);
+	absorbDisplayRows(frag);
+	const elapsed = performance.now() - t0;
+	assert.ok(rows.length >= 1, "merged rows produced");
+	assert.ok(elapsed < 200, `Expected 1,000 fragmented lines in <200ms, took ${elapsed.toFixed(1)}ms`);
+
+	// Pathological 1-column page with many horizontal paragraph gaps stays fast in detectColumns
+	const gapped = [];
+	for (let i = 0; i < 120; i++) {
+		const y = 2000 - i * 12 - Math.floor(i / 3) * 20;
+		gapped.push({
+			rot: 0,
+			text: "The quick brown fox jumps over the lazy dog across the whole column.",
+			rect: [72, y, 540, y + 10],
+		});
+	}
+	const t1 = performance.now();
+	const detected = detectColumns(gapped, [0, 0, 612, 2100]);
+	const colElapsed = performance.now() - t1;
+	assert.strictEqual(detected.length, 1, "1-column gapped page stays 1 column");
+	assert.ok(colElapsed < 100, `Expected gapped 1-col detectColumns in <100ms, took ${colElapsed.toFixed(1)}ms`);
+
+	// collectBlocks calls getComputedStyle at most once per connected element
+	let styleCalls = 0;
+	const el = (name, ...children) => {
+		const node = { nodeType: 1, localName: name, isConnected: true, childNodes: children };
+		children.forEach((c, k) => { c.parentElement = node; c.nextSibling = children[k + 1] || null; });
+		node.firstChild = children[0] || null;
+		return node;
+	};
+	const t = (text) => ({ nodeType: 3, nodeValue: text });
+	const fakeWin = {
+		getComputedStyle(node) {
+			styleCalls++;
+			return { display: node.localName === "span" ? "inline" : "block", visibility: "visible" };
+		},
+	};
+	const root = el("body", el("p", el("span", t("Hello")), el("span", t(" world."))));
+	const blks = collectBlocks(root, fakeWin);
+	assert.strictEqual(blks.length, 1);
+	assert.strictEqual(styleCalls, 3, "getComputedStyle called once per element (p + 2 spans), not twice");
 }
 
 console.log("all tests passed");

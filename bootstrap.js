@@ -888,25 +888,61 @@ function detectColumns(lines, viewBox) {
 // A gutter separates two bodies of text. The channel between a table's columns
 // is white too, but what stands either side of it is not text: short pieces,
 // not lines running most of their side's width.
-function cutRegions(ls, pageWidth, depth) {
+const minBy = (list, pick) => {
+	let best = Infinity;
+	for (let i = 0; i < list.length; i++) {
+		const v = pick(list[i]);
+		if (v < best) best = v;
+	}
+	return best;
+};
+
+const maxBy = (list, pick) => {
+	let best = -Infinity;
+	for (let i = 0; i < list.length; i++) {
+		const v = pick(list[i]);
+		if (v > best) best = v;
+	}
+	return best;
+};
+
+function cutRegions(ls, pageWidth, depth, state = null, vPath = "0") {
 	const region = () => [{ left: -Infinity, right: Infinity, top: -Infinity, bottom: Infinity, lines: ls }];
 	if (depth > 5 || ls.length < 6) return region();
-	const v = verticalGutter(ls, pageWidth, depth);
+	if (!state) {
+		const sorted = [...ls].sort((a, b) => ((b.rect[1] + b.rect[3]) - (a.rect[1] + a.rect[3])));
+		const idOf = new Map();
+		for (let i = 0; i < sorted.length; i++) idOf.set(sorted[i], i);
+		return cutRegions(sorted, pageWidth, depth, { budget: 96, failed: new Map(), idOf, vSeq: 0 }, "0");
+	}
+	// A subset narrower than 0.4 * pageWidth can never host a vertical gutter at
+	// this depth or any deeper cut, so it always collapses back to one region.
+	const spanWidth = maxBy(ls, (l) => l.rect[2]) - minBy(ls, (l) => l.rect[0]);
+	if (spanWidth < 0.4 * pageWidth) return region();
+	const key = `${vPath}|${state.idOf.get(ls[0])}|${state.idOf.get(ls[ls.length - 1])}|${ls.length}`;
+	const prevFail = state.failed.get(key);
+	if (prevFail !== undefined && prevFail <= depth) return region();
+	if (state.budget <= 0) return region();
+	state.budget--;
+	const v = verticalGutter(ls, pageWidth, depth, state);
 	if (v !== null) {
 		const left = ls.filter((l) => centerX(l) < v), right = ls.filter((l) => centerX(l) >= v);
-		return [...cutRegions(left, pageWidth, depth + 1), ...cutRegions(right, pageWidth, depth + 1)];
+		const lp = String(++state.vSeq), rp = String(++state.vSeq);
+		return [...cutRegions(left, pageWidth, depth + 1, state, lp), ...cutRegions(right, pageWidth, depth + 1, state, rp)];
 	}
 	for (const y of horizontalGaps(ls).slice(0, 3)) {
+		if (state.budget <= 0) break;
 		const top = ls.filter((l) => (l.rect[1] + l.rect[3]) / 2 > y), bottom = ls.filter((l) => (l.rect[1] + l.rect[3]) / 2 <= y);
 		if (!top.length || !bottom.length) continue;
-		const upper = cutRegions(top, pageWidth, depth + 1), lower = cutRegions(bottom, pageWidth, depth + 1);
+		const upper = cutRegions(top, pageWidth, depth + 1, state, vPath), lower = cutRegions(bottom, pageWidth, depth + 1, state, vPath);
 		if (upper.length > 1 || lower.length > 1) return [...upper, ...lower];
 	}
+	if (state.budget > 0) state.failed.set(key, depth);
 	return region();
 }
 
-function verticalGutter(ls, pageWidth, depth = 0) {
-	const left = Math.min(...ls.map((l) => l.rect[0])), right = Math.max(...ls.map((l) => l.rect[2]));
+function verticalGutter(ls, pageWidth, depth = 0, state = null) {
+	const left = minBy(ls, (l) => l.rect[0]), right = maxBy(ls, (l) => l.rect[2]);
 	const width = right - left;
 	if (width < 0.4 * pageWidth) return null;
 	// One bin a point: a gutter between two columns can be as narrow as
@@ -939,13 +975,13 @@ function verticalGutter(ls, pageWidth, depth = 0) {
 	// two columns however narrow the white between them.
 	const captioned = sides.every((side) => side.some((l) => CAPTION_RE.test(l.text)));
 	if (best.w / perPoint < 5 && !captioned) return null;
-	const top = Math.max(...ls.map((l) => l.rect[3])), bottom = Math.min(...ls.map((l) => l.rect[1]));
+	const top = maxBy(ls, (l) => l.rect[3]), bottom = minBy(ls, (l) => l.rect[1]);
 	const minLines = Math.max(3, Math.ceil(ls.length * 0.15));
 	for (const side of sides) {
 		if (side.length < minLines) return null;
-		const span = Math.max(...side.map((l) => l.rect[3])) - Math.min(...side.map((l) => l.rect[1]));
+		const span = maxBy(side, (l) => l.rect[3]) - minBy(side, (l) => l.rect[1]);
 		if (span < 0.5 * (top - bottom)) return null;
-		const sideWidth = Math.max(...side.map((l) => l.rect[2])) - Math.min(...side.map((l) => l.rect[0])) || 1;
+		const sideWidth = maxBy(side, (l) => l.rect[2]) - minBy(side, (l) => l.rect[0]) || 1;
 		// Enough of it runs its width: a column can hold a table of its own,
 		// but half of a table split down its middle holds almost no long line.
 		const long = side.filter((l) => l.rect[2] - l.rect[0] >= 0.6 * sideWidth).length;
@@ -953,7 +989,8 @@ function verticalGutter(ls, pageWidth, depth = 0) {
 		// ...unless the side is columns of its own: three columns with a figure
 		// across the first two leave no line on the left running its width but
 		// the caption's, and those columns are found by cutting that side again.
-		if (cutRegions(side, pageWidth, depth + 1).length > 1) continue;
+		const sp = state ? String(++state.vSeq) : "0";
+		if (cutRegions(side, pageWidth, depth + 1, state, sp).length > 1) continue;
 		return null;
 	}
 	return x;
@@ -979,10 +1016,10 @@ function finishRegions(regions) {
 	for (const r of regions) {
 		if (!r.lines.length) continue;
 		cols.push({
-			left: Math.min(...r.lines.map((l) => l.rect[0])),
-			right: Math.max(...r.lines.map((l) => l.rect[2])),
-			bottom: Math.min(...r.lines.map((l) => l.rect[1])),
-			top: Math.max(...r.lines.map((l) => l.rect[3])),
+			left: minBy(r.lines, (l) => l.rect[0]),
+			right: maxBy(r.lines, (l) => l.rect[2]),
+			bottom: minBy(r.lines, (l) => l.rect[1]),
+			top: maxBy(r.lines, (l) => l.rect[3]),
 			members: new Set(r.lines),
 		});
 	}
@@ -1205,29 +1242,57 @@ function markEquationNumbers(lines) {
 // and denominator — so they gather into one region; two rows of an align
 // environment gather into one as well, which is what they are.
 function displayRows(lines) {
-	const rows = [];
+	const groups = new Map();
 	for (const line of lines) {
 		if (line.furniture || line.kind !== "display") continue;
-		rows.push({ col: line.col, rot: line.rot, rect: line.rect.slice(), size: line.size });
+		let byRot = groups.get(line.col);
+		if (!byRot) {
+			byRot = new Map();
+			groups.set(line.col, byRot);
+		}
+		let list = byRot.get(line.rot);
+		if (!list) {
+			list = [];
+			byRot.set(line.rot, list);
+		}
+		list.push({ col: line.col, rot: line.rot, rect: line.rect.slice(), size: line.size });
 	}
-	let merged = true;
-	while (merged) {
-		merged = false;
-		for (let i = rows.length - 1; i > 0 && !merged; i--) {
-			for (let j = i - 1; j >= 0; j--) {
-				const a = rows[j], b = rows[i];
-				if (a.col !== b.col || a.rot !== b.rot) continue;
-				const gap = Math.max(a.rect[1], b.rect[1]) - Math.min(a.rect[3], b.rect[3]);
-				if (gap > 1.6 * Math.max(a.size, b.size)) continue;
-				a.rect = [
-					Math.min(a.rect[0], b.rect[0]), Math.min(a.rect[1], b.rect[1]),
-					Math.max(a.rect[2], b.rect[2]), Math.max(a.rect[3], b.rect[3]),
-				];
-				a.size = Math.max(a.size, b.size);
-				rows.splice(i, 1);
-				merged = true;
-				break;
+	const rows = [];
+	for (const byRot of groups.values()) {
+		for (const list of byRot.values()) {
+			list.sort((a, b) => (a.rect[1] - b.rect[1]) || (a.rect[3] - b.rect[3]));
+			const stack = [];
+			for (let i = 0; i < list.length; i++) {
+				const cur = list[i];
+				if (!stack.length) {
+					stack.push(cur);
+					continue;
+				}
+				const top = stack[stack.length - 1];
+				const gap = Math.max(top.rect[1], cur.rect[1]) - Math.min(top.rect[3], cur.rect[3]);
+				if (gap <= 1.6 * Math.max(top.size, cur.size)) {
+					top.rect[0] = Math.min(top.rect[0], cur.rect[0]);
+					top.rect[1] = Math.min(top.rect[1], cur.rect[1]);
+					top.rect[2] = Math.max(top.rect[2], cur.rect[2]);
+					top.rect[3] = Math.max(top.rect[3], cur.rect[3]);
+					top.size = Math.max(top.size, cur.size);
+					while (stack.length >= 2) {
+						const prev = stack[stack.length - 2];
+						const last = stack[stack.length - 1];
+						const backGap = Math.max(prev.rect[1], last.rect[1]) - Math.min(prev.rect[3], last.rect[3]);
+						if (backGap > 1.6 * Math.max(prev.size, last.size)) break;
+						prev.rect[0] = Math.min(prev.rect[0], last.rect[0]);
+						prev.rect[1] = Math.min(prev.rect[1], last.rect[1]);
+						prev.rect[2] = Math.max(prev.rect[2], last.rect[2]);
+						prev.rect[3] = Math.max(prev.rect[3], last.rect[3]);
+						prev.size = Math.max(prev.size, last.size);
+						stack.pop();
+					}
+				} else {
+					stack.push(cur);
+				}
 			}
+			for (let i = 0; i < stack.length; i++) rows.push(stack[i]);
 		}
 	}
 	return rows;
@@ -1547,7 +1612,7 @@ function markContentsEntries(lines) {
 		while (j < flow.length && short(flow[j]) && SECTION_LABEL_RE.test(flow[j].text)
 			&& (j === i || tight(flow[j - 1], flow[j]))) j++;
 		if (j - i >= 3) {
-			const deepest = Math.max(...flow.slice(i, j).map((line) => line.rect[0]));
+			const deepest = maxBy(flow.slice(i, j), (line) => line.rect[0]);
 			for (let k = i; k < j; k++) flow[k].entryStart = true;
 			while (j < flow.length && short(flow[j]) && tight(flow[j - 1], flow[j])
 				&& flow[j].rect[0] <= deepest + flow[j].size && /^\s*\p{Lu}/u.test(flow[j].text)) {
@@ -1685,26 +1750,33 @@ function absorbDisplayRows(lines) {
 	// "a(·) admissible from x" under an inf is. A sentence is never set in it.
 	const bodySize = median(lines.filter((line) => !line.furniture).map((line) => line.size)) || 10;
 	const measure = proseMeasure(lines);
-	for (let pass = 0; pass < lines.length; pass++) {
+	let candidates = lines.filter((line) => !line.furniture && line.kind !== "display"
+		&& !line.flow && !line.inline && line.tableRow === undefined);
+	const maxPasses = Math.min(lines.length, 32);
+	for (let pass = 0; pass < maxPasses && candidates.length; pass++) {
 		let absorbed = false;
-		for (const line of lines) {
+		const remaining = [];
+		for (const line of candidates) {
 			// Position alone reaches a line above or below the row, which is right
-		// for a fraction's numerator and wrong for the tail of a sentence. So
-		// a piece must either carry no words — an operator name like `min`
-		// does not count as one — or be set in script type.
-		if (line.furniture || line.kind === "display" || line.flow || line.inline || line.tableRow !== undefined) continue;
-		if (line.flow === false) {
-			// Off the flow, words are no evidence of prose: only where it stands.
-		} else if (carriesFormulaOn(line, rows, measure)) {
-			line.kind = "display";
-			absorbed = true;
-			continue;
-		}
-		if (line.flow === undefined && line.textWords > 0 && line.size >= 0.85 * bodySize && !interleaved(line, lines)) continue;
+			// for a fraction's numerator and wrong for the tail of a sentence. So
+			// a piece must either carry no words — an operator name like `min`
+			// does not count as one — or be set in script type.
+			if (line.flow === false) {
+				// Off the flow, words are no evidence of prose: only where it stands.
+			} else if (carriesFormulaOn(line, rows, measure)) {
+				line.kind = "display";
+				absorbed = true;
+				continue;
+			}
+			if (line.flow === undefined && line.textWords > 0 && line.size >= 0.85 * bodySize && !interleaved(line, lines)) {
+				remaining.push(line);
+				continue;
+			}
 			const height = line.rect[3] - line.rect[1];
 			const width = line.rect[2] - line.rect[0];
 			if (height <= 0) continue;
 			const centre = (line.rect[1] + line.rect[3]) / 2;
+			let took = false;
 			for (const row of rows) {
 				if (row.col !== line.col || row.rot !== line.rot) continue;
 				// Horizontally inside the row, not merely touching it.
@@ -1714,10 +1786,13 @@ function absorbDisplayRows(lines) {
 				if (centre < row.rect[1] - 0.8 * height || centre > row.rect[3] + 0.8 * height) continue;
 				line.kind = "display";
 				absorbed = true;
+				took = true;
 				break;
 			}
+			if (!took) remaining.push(line);
 		}
 		if (!absorbed) break;
+		candidates = remaining;
 		rows = displayRows(lines);
 	}
 }
@@ -1910,7 +1985,7 @@ function detectTables(lines, cols) {
 				const members = group.flatMap((r) => r.lines);
 				const core = members.filter((l) => !straddles(l));
 				const own = core.length ? core : members;
-				const top = Math.max(...own.map((l) => l.rect[3])), bottom = Math.min(...own.map((l) => l.rect[1]));
+				const top = maxBy(own, (l) => l.rect[3]), bottom = minBy(own, (l) => l.rect[1]);
 				// One box for the whole row, shared by its lines.
 				const box = [table.left, bottom, table.right, top];
 				boxes.push(box);
@@ -1978,7 +2053,7 @@ function detectTables(lines, cols) {
 // a line of prose. A figure's text is not a table.
 const CAPTION_RE = /^\s*(?:(Table|TABLE|Tab\.)|Figure|FIGURE|Fig\.)\s*[\dA-Z]/;
 function captionOf(run, lines, size) {
-	const left = Math.min(...run.map((r) => r.rect[0])), right = Math.max(...run.map((r) => r.rect[2]));
+	const left = minBy(run, (r) => r.rect[0]), right = maxBy(run, (r) => r.rect[2]);
 	const inRun = new Set(run.flatMap((r) => r.lines));
 	const near = lines.filter((l) => !inRun.has(l) && !l.blank && l.rect[0] < right && l.rect[2] > left);
 	const words = (l) => l.textWords >= 4 && Math.max(0, ...l.tightCells.slice(1).map((c, k) => c[0] - l.tightCells[k][1])) < 1.5 * l.size;
@@ -2047,7 +2122,7 @@ function tableOf(run, colWidth, size, col, named = false) {
 	const running = multiRows.filter((r) => r.rect[2] >= col.right - size
 		&& r.lines.some((l) => l.textWords >= 4)).length;
 	if (running >= 0.6 * multiRows.length) return null;
-	const left = Math.min(...run.map((r) => r.rect[0])), right = Math.max(...run.map((r) => r.rect[2]));
+	const left = minBy(run, (r) => r.rect[0]), right = maxBy(run, (r) => r.rect[2]);
 	if (right - left < 0.4 * colWidth) return null;
 	// A matrix or an aligned derivation is laid out the same way; its rows are
 	// formulas, a table's are words and figures.
@@ -2165,7 +2240,7 @@ function tableOf(run, colWidth, size, col, named = false) {
 		// names the rows beside it; it does not make them one.)
 		if (e > s && after && rowOf.get(after) < rowOf.get(stream[e])
 			&& columnOf((stream[s].rect[0] + stream[s].rect[2]) / 2) > 0
-			&& after.rect[0] >= Math.min(...cell.map((l) => l.rect[2])) - 0.5 * size
+			&& after.rect[0] >= minBy(cell, (l) => l.rect[2]) - 0.5 * size
 			&& unevenColumns(rowOf.get(stream[s]), rowOf.get(stream[e]))) {
 			for (let k = rowOf.get(stream[s]); k < rowOf.get(stream[e]); k++) {
 				const a = find(k), b = find(k + 1);
@@ -2945,8 +3020,8 @@ function rangeToUnit(chars, text, map, a, b, kind, wholeArea, col, band) {
 		em: percentile(sizes, 0.75) || (rects[0][3] - rects[0][1]) || 1,
 		text: text.slice(a, b).trim(),
 		rects,
-		top: Math.max(...rects.map((r) => r[3])),
-		left: Math.min(...rects.map((r) => r[0])),
+		top: maxBy(rects, (r) => r[3]),
+		left: minBy(rects, (r) => r[0]),
 	};
 }
 
@@ -3125,7 +3200,7 @@ function segmentPage(rawChars, viewBox, opts = {}) {
 					unit.col = region;
 					const own = unit.rects.filter((r) => (r[0] + r[2]) / 2 >= home.left && (r[0] + r[2]) / 2 <= home.right
 						&& (r[1] + r[3]) / 2 >= home.bottom && (r[1] + r[3]) / 2 <= home.top);
-					if (own.length) unit.order = Math.max(...own.map((r) => r[3]));
+					if (own.length) unit.order = maxBy(own, (r) => r[3]);
 				}
 				out[g].push(unit);
 			}
@@ -3946,7 +4021,7 @@ function pickVisible(session, units) {
 	if (!pageBox.height) return 0;
 	const cut = (container.getBoundingClientRect().top - pageBox.top) / pageBox.height * 100;
 	for (let i = 0; i < units.length; i++) {
-		const top = Math.min(...units[i].rects.map((r) => toPercent(r, pv.viewport).top));
+		const top = minBy(units[i].rects, (r) => toPercent(r, pv.viewport).top);
 		if (top >= cut - 1) return i;
 	}
 	return units.length - 1;
@@ -4250,24 +4325,25 @@ const EPUB_BLOCK_DISPLAYS = new Set(["block", "list-item", "table-cell", "table"
 // An element the book's own stylesheet hides — a page-number span, a nav, a
 // screen-reader note — carries no text a reader can step onto, and its words
 // have no place in the sentence around it.
-function isHidden(el, win) {
-	if (!win || !el.isConnected) return false;
+function isHidden(el, win, style) {
+	if (style === null || !win || !el.isConnected) return false;
 	try {
-		const style = win.getComputedStyle(el);
-		return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse";
+		const s = style !== undefined ? style : win.getComputedStyle(el);
+		return s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse";
 	} catch (e) {
 		return false;
 	}
 }
 
-function isBlockElement(el, win) {
+function isBlockElement(el, win, style) {
 	const name = (el.localName || "").toLowerCase();
 	if (EPUB_BLOCKS.has(name)) return true;
 	// A book's own stylesheet can make a span a paragraph; asked only of what is
 	// in the document, since a section not on screen has no computed style.
-	if (!win || !el.isConnected) return false;
+	if (style === null || !win || !el.isConnected) return false;
 	try {
-		return EPUB_BLOCK_DISPLAYS.has(win.getComputedStyle(el).display);
+		const s = style !== undefined ? style : win.getComputedStyle(el);
+		return EPUB_BLOCK_DISPLAYS.has(s.display);
 	} catch (e) {
 		return false;
 	}
@@ -4297,10 +4373,15 @@ function collectBlocks(root, win) {
 			}
 			if (child.nodeType !== 1) continue;
 			const name = (child.localName || "").toLowerCase();
-			if (EPUB_SKIP.has(name) || isHidden(child, win)) continue;
+			if (EPUB_SKIP.has(name)) continue;
+			let style = null;
+			if (win && child.isConnected) {
+				try { style = win.getComputedStyle(child); } catch (e) { style = null; }
+			}
+			if (isHidden(child, win, style)) continue;
 			if (name === "br") { pieces.push({ text: " " }); continue; }
 			const math = inMath || name === "math" || name === "svg" || name.startsWith("mjx-");
-			const block = isBlockElement(child, win);
+			const block = isBlockElement(child, win, style);
 			const was = heading;
 			if (block) { flush(); heading = /^h[1-6]$/.test(name); }
 			walk(child, math);
@@ -4739,12 +4820,39 @@ function startDomSession(reader, doc, btn, dv, restore = "note") {
 	dv.doc.addEventListener("click", onClick, true);
 	session.handlers.push(() => dv.doc.removeEventListener("click", onClick, true));
 	// Lines move when the text reflows: a resize, a change of font size.
-	const dropLines = () => {
+	// Debounce so dragging a window/sidebar never triggers per-frame domLines().
+	let dropTimer = null;
+	const hasLineCache = () => {
+		for (const key of session.units.keys()) if (key.endsWith(":line")) return true;
+		return false;
+	};
+	const clearDropTimer = () => {
+		if (dropTimer !== null) {
+			try { dv.win.clearTimeout(dropTimer); } catch (e) { /* gone */ }
+			dropTimer = null;
+		}
+	};
+	const flushDropLines = () => {
+		dropTimer = null;
+		if (sessions.get(reader) !== session) return;
 		if (!session.units.size) return;
-		const was = currentDomUnit(session);
+		const inLineMode = granularity() === "line";
+		if (!inLineMode && !hasLineCache()) return;
+		const was = inLineMode ? currentDomUnit(session) : null;
 		for (const key of [...session.units.keys()]) if (key.endsWith(":line")) session.units.delete(key);
 		if (was) reanchorDom(session, was);
 	};
+	const dropLines = () => {
+		if (!session.units.size) return;
+		if (granularity() !== "line" && !hasLineCache()) return;
+		clearDropTimer();
+		try {
+			dropTimer = dv.win.setTimeout(flushDropLines, 180);
+		} catch (e) {
+			flushDropLines();
+		}
+	};
+	session.handlers.push(clearDropTimer);
 	try {
 		const observer = new dv.win.ResizeObserver(dropLines);
 		observer.observe(dv.doc.body);
@@ -4975,7 +5083,7 @@ function readAloudKeyLabel(pair) {
 // has the focus. The second arrives with the document being opened, which can
 // be later than the toolbar, so it is waited for.
 const keyWatched = new WeakSet();
-let keyWatchOffs = [];
+const keyWatchOffs = new Set();
 
 function watchToggleKey(reader, doc) {
 	if (keyWatched.has(reader)) return;
@@ -5002,20 +5110,40 @@ function watchToggleKey(reader, doc) {
 		if (!d || seen.has(d)) return;
 		seen.add(d);
 		d.addEventListener("keydown", onKey, true);
-		const off = () => { try { d.removeEventListener("keydown", onKey, true); } catch (e) { /* gone */ } };
-		keyWatchOffs.push(off);
-		const win = d.defaultView;
-		if (win) win.addEventListener("unload", off, { once: true });
+		const dWin = d.defaultView;
+		const off = () => {
+			keyWatchOffs.delete(off);
+			try { d.removeEventListener("keydown", onKey, true); } catch (e) { /* gone */ }
+			try { if (dWin) dWin.removeEventListener("unload", off); } catch (e) { /* gone */ }
+		};
+		keyWatchOffs.add(off);
+		if (dWin) dWin.addEventListener("unload", off, { once: true });
 	};
 	attach(doc);
 	// The view's document, as soon as there is one. Tried for a few seconds and
 	// then left: a tab that never opens a document has no keys to catch.
 	const win = doc.defaultView;
 	let tries = 0;
+	let findTimer = null;
+	let findStopped = false;
+	const stopFind = () => {
+		findStopped = true;
+		keyWatchOffs.delete(stopFind);
+		if (findTimer !== null) {
+			try { if (win) win.clearTimeout(findTimer); } catch (e) { /* gone */ }
+			findTimer = null;
+		}
+		try { if (win) win.removeEventListener("unload", stopFind); } catch (e) { /* gone */ }
+	};
+	keyWatchOffs.add(stopFind);
+	if (win) win.addEventListener("unload", stopFind, { once: true });
 	const findView = () => {
+		findTimer = null;
+		if (stopped || findStopped) { stopFind(); return; }
 		const v = viewerOf(reader) || domViewOf(reader);
-		if (v && v.doc) { attach(v.doc); return; }
-		if (++tries < 10 && win) win.setTimeout(findView, 800);
+		if (v && v.doc) { attach(v.doc); stopFind(); return; }
+		if (++tries < 10 && win) findTimer = win.setTimeout(findView, 800);
+		else stopFind();
 	};
 	findView();
 }
@@ -6430,7 +6558,7 @@ function bestUnit(units, spot) {
 	// Nothing matched — the document changed, or it is being read a different
 	// way. The top of the saved box is still roughly where the eye was.
 	if (spot && spot.rects && spot.rects.length) {
-		const top = Math.max(...spot.rects.map((r) => r[3]));
+		const top = maxBy(spot.rects, (r) => r[3]);
 		let near = 0, gap = Infinity;
 		for (let i = 0; i < units.length; i++) {
 			const d = Math.abs(units[i].top - top);
@@ -6853,8 +6981,8 @@ function shutdown() {
 		if (el) try { el.remove(); } catch (e) { /* tab gone */ }
 	}
 	buttons.clear();
-	for (const off of keyWatchOffs) off();
-	keyWatchOffs = [];
+	for (const off of [...keyWatchOffs]) off();
+	keyWatchOffs.clear();
 	dropInjectedStyles();
 	pageCache.clear();
 	for (const o of prefObservers) {
